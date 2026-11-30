@@ -1,3 +1,14 @@
+wignix-st
+=========
+The terminal of WigNix i586 (ThinkPad 770). A fork of st 0.9.3.
+
+Changes: scrollback (Shift+PageUp/PageDown), built-in box drawing
+(boxdraw.c), spare fonts (font2), a glyph cache, Terminus 14 px. The
+settings live in config.h, which is tracked. Packaged as `st` in
+wignix-packages.
+
+The upstream README follows.
+
 st - simple terminal
 --------------------
 st is a simple terminal emulator for X which sucks less.
