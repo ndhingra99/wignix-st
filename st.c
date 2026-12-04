@@ -202,6 +202,8 @@ static void tswapscreen(void);
 static void tsetmode(int, int, const int *, int);
 static int twrite(const char *, int, int);
 static void tfulldirt(void);
+static void tdropscroll(void);
+static void tqueuescroll(int, int);
 static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
@@ -226,6 +228,8 @@ static char base64dec_getc(const char **);
 static ssize_t xwrite(int, const char *, size_t);
 
 /* Globals */
+/* upward scroll of rows pendtop..pendbot not yet applied to the pixels */
+static int pendn, pendtop, pendbot;
 static Term term;
 static Selection sel;
 static CSIEscape csiescseq;
@@ -1013,6 +1017,40 @@ tfulldirt(void)
 	tsetdirt(0, term.row-1);
 }
 
+/* give up on moving pixels: redraw the rows the pending scroll covered */
+void
+tdropscroll(void)
+{
+	if (pendn)
+		tsetdirt(pendtop, pendbot);
+	pendn = 0;
+}
+
+/*
+ * Rows orig..bot are about to move up by n. Move their dirty flags along and
+ * remember the distance, so draw() can shift the pixels instead of rendering
+ * every row again.
+ */
+void
+tqueuescroll(int orig, int n)
+{
+	int i, rows = term.bot - orig + 1;
+
+	if (pendn && (pendtop != orig || pendbot != term.bot))
+		tdropscroll();
+	if (n <= 0 || term.scr != 0 || sel.ob.x != -1 || pendn + n >= rows) {
+		pendn = 0;
+		tsetdirt(orig, term.bot);
+		return;
+	}
+	pendtop = orig;
+	pendbot = term.bot;
+	pendn += n;
+	for (i = orig; i <= term.bot - n; i++)
+		term.dirty[i] = term.dirty[i+n];
+	tsetdirt(term.bot - n + 1, term.bot);
+}
+
 void
 tcursor(int mode)
 {
@@ -1122,6 +1160,7 @@ tscrolldown(int orig, int n, int copyhist)
 		term.line[term.bot] = temp;
 	}
 
+	tdropscroll();
 	tsetdirt(orig, term.bot-n);
 	tclearregion(0, term.bot-n+1, term.col-1, term.bot);
 
@@ -1154,7 +1193,7 @@ tscrollup(int orig, int n, int copyhist)
 		term.scr = MIN(term.scr + n, HISTSIZE-1);
 
 	tclearregion(0, orig, term.col-1, orig+n-1);
-	tsetdirt(orig+n, term.bot);
+	tqueuescroll(orig, n);
 
 	for (i = orig; i <= term.bot-n; i++) {
 		temp = term.line[i];
@@ -2665,6 +2704,8 @@ tresize(int col, int row)
 		free(term.line[i]);
 		free(term.alt[i]);
 	}
+	pendn = 0; /* the whole screen is redrawn after a resize */
+
 	/* ensure that both src and dst are not NULL */
 	if (i > 0) {
 		memmove(term.line, term.line + i, row * sizeof(Line));
@@ -2758,6 +2799,16 @@ draw(void)
 
 	if (!xstartdraw())
 		return;
+
+	if (pendn && term.scr == 0 && sel.ob.x == -1) {
+		if (xscroll(pendtop, pendbot, pendn)) {
+			/* the cursor drawn in those rows moved with them */
+			if (BETWEEN(term.ocy, pendtop, pendbot))
+				term.ocy = MAX(term.ocy - pendn, pendtop);
+			pendn = 0;
+		}
+	}
+	tdropscroll();
 
 	/* adjust cursor position */
 	LIMIT(term.ocx, 0, term.col-1);

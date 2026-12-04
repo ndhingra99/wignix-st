@@ -147,6 +147,8 @@ static void xdrawglyphfontspecs(const XftGlyphFontSpec *, Glyph, int, int, int);
 static void xdrawglyph(Glyph, int, int);
 static void xclear(int, int, int, int);
 static void markcopy(int);
+static void flushcopy(void);
+static void markcell(int, int, Glyph);
 static int xgeommasktogravity(int);
 static int ximopen(Display *);
 static void ximinstantiate(Display *, XPointer, XPointer);
@@ -1635,13 +1637,20 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og)
 {
 	Color drawcol;
 
-	markcopy(oy);
-	markcopy(cy);
+	markcell(ox, oy, og);
+	markcell(cx, cy, g);
 
 	/* remove the old cursor */
 	if (selected(ox, oy))
 		og.mode ^= ATTR_REVERSE;
 	xdrawglyph(og, ox, oy);
+	/* bar, underline and outline cursors draw over the cell: make it valid */
+	{
+		Glyph under = g;
+		if (selected(cx, cy))
+			under.mode ^= ATTR_REVERSE;
+		xdrawglyph(under, cx, cy);
+	}
 
 	if (IS_SET(MODE_HIDE))
 		return;
@@ -1762,8 +1771,12 @@ xsettitle(char *p)
 	XFree(prop.value);
 }
 
-/* pixel band actually touched this frame, for a minimal XCopyArea */
+/* run of rows drawn but not yet copied to the window, and the cursor cells */
 static int copyy1 = -1, copyy2 = -1;
+static XRectangle cur[2];
+static int ncur;
+/* only then are the window's own pixels safe to move */
+static int unobscured;
 
 static void
 markcopy(int y)
@@ -1773,16 +1786,53 @@ markcopy(int y)
 
 	if (b >= borderpx + win.th)
 		b = win.h;
+	/* buf is stale between runs of drawn rows, so copy each run alone */
+	if (copyy1 >= 0 && a > copyy2)
+		flushcopy();
 	if (copyy1 < 0 || a < copyy1)
 		copyy1 = a;
 	if (b > copyy2)
 		copyy2 = b;
 }
 
+static void
+flushcopy(void)
+{
+	if (copyy1 >= 0 && copyy2 > copyy1)
+		XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, copyy1, win.w,
+				copyy2 - copyy1, 0, copyy1);
+	copyy1 = copyy2 = -1;
+}
+
+static void
+markcell(int x, int y, Glyph g)
+{
+	cur[ncur++] = (XRectangle){ borderpx + x * win.cw, borderpx + y * win.ch,
+		win.cw * ((g.mode & ATTR_WIDE) ? 2 : 1), win.ch };
+}
+
+/*
+ * Move rows top+n..bot up to top in the window, where the server can blit.
+ * buf is not moved: only what is drawn in a frame is copied out of it. A
+ * covered window has no pixels to move; return 0 to have the rows redrawn.
+ */
+int
+xscroll(int top, int bot, int n)
+{
+	int dst = borderpx + top * win.ch;
+
+	if (!unobscured)
+		return 0;
+	XCopyArea(xw.dpy, xw.win, xw.win, dc.gc, 0, dst + n * win.ch, win.w,
+			(bot - top + 1 - n) * win.ch, 0, dst);
+	return 1;
+}
+
 int
 xstartdraw(void)
 {
 	copyy1 = copyy2 = -1;
+	ncur = 0;
 	return IS_SET(MODE_VISIBLE);
 }
 
@@ -1821,9 +1871,12 @@ xdrawline(Line line, int x1, int y1, int x2)
 void
 xfinishdraw(void)
 {
-	if (copyy1 >= 0 && copyy2 > copyy1)
-		XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, copyy1, win.w,
-				copyy2 - copyy1, 0, copyy1);
+	int i;
+
+	flushcopy();
+	for (i = 0; i < ncur; i++)
+		XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, cur[i].x, cur[i].y,
+				cur[i].width, cur[i].height, cur[i].x, cur[i].y);
 	XSetForeground(xw.dpy, dc.gc,
 			dc.col[IS_SET(MODE_REVERSE)?
 				defaultfg : defaultbg].pixel);
@@ -1844,8 +1897,8 @@ xximspot(int x, int y)
 void
 expose(XEvent *ev)
 {
-	/* buf already holds the full rendered image; just blit it. */
-	XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w, win.h, 0, 0);
+	/* buf is not kept whole across scrolls: render again */
+	redraw();
 }
 
 void
@@ -1853,12 +1906,14 @@ visibility(XEvent *ev)
 {
 	XVisibilityEvent *e = &ev->xvisibility;
 
+	unobscured = e->state == VisibilityUnobscured;
 	MODBIT(win.mode, e->state != VisibilityFullyObscured, MODE_VISIBLE);
 }
 
 void
 unmap(XEvent *ev)
 {
+	unobscured = 0;
 	win.mode &= ~MODE_VISIBLE;
 }
 
